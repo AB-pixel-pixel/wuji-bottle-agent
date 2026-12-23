@@ -1,0 +1,257 @@
+"""HexaShell entry point. No hardware publisher, simulator or model in smoke mode."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import tempfile
+from urllib.parse import urlsplit
+
+from skills import DESTINATIONS, STAGES, Trial, operator
+
+ROOT = Path(__file__).resolve().parent
+PIN = "11d48444ca8a09413cb03fe9d6e2521d3e1e8fa3"
+
+
+def prepare(source, folder):
+    # Export committed files only. The worker imports proxies inside hexashell.
+    archive = folder / "upstream.tar"
+    subprocess.run(["git", "-C", str(source), "archive", "--format=tar",
+                    "-o", str(archive), PIN, "hexashell"], check=True)
+    subprocess.run(["tar", "-xf", str(archive), "-C", str(folder)], check=True)
+    shutil.copyfile(ROOT / "proxy.py", folder / "hexashell/bottle_proxy.py")
+    sys.path.insert(0, str(folder))
+
+
+def run(args):
+    from hexashell.runtime.episode import Episode, Settings
+    from hexashell.runtime.session import Session
+    from hexashell.kernel.host import CallFailed
+    from hexashell.runtime.llm import GatewayError
+
+    from capture import Capture
+    from feedback import Feedback
+    from reference import compare, read_reference
+    script = str(ROOT / "smoke.cells") if args.mode in ("smoke", "guided") else ""
+    cfg = Settings(script=script, max_turns=args.turns, budget_s=args.seconds,
+                   api_key_file="", request_timeout_s=60, stream=not args.no_stream)
+    if not script:
+        cfg.api_base = os.environ["HEXASHELL_API_BASE"]
+        cfg.model = os.environ["HEXASHELL_MODEL"]
+        cfg.api = args.api
+        url = urlsplit(cfg.api_base)
+        local = url.hostname in ("127.0.0.1", "::1")
+        if (url.scheme not in ("https", "http") or not url.hostname or
+                url.username is not None or url.query or url.fragment or
+                (not local and (args.mode == "operator" or url.scheme != "https"))):
+            raise ValueError("Use HTTPS for synthetic runs or loopback for operator mode")
+        cfg.api_key()
+    site = args.mode in ("operator", "guided")
+    if site and not args.camera:
+        raise ValueError("site runs require at least one --camera")
+    if (args.ros_python or args.reference) and not site:
+        raise ValueError("site feedback is disabled for synthetic runs")
+    if args.reference and not args.ros_python:
+        raise ValueError("--reference requires --ros-python")
+    if (args.arm_topic or args.hand_topic or args.mapping) and not args.ros_python:
+        raise ValueError("ROS options require --ros-python")
+    points = read_reference(args.reference, args.side, args.item) if args.reference else None
+    if args.camera and not site:
+        raise ValueError("physical cameras require guided or operator mode")
+    if args.vision and (args.mode != "operator" or not args.camera):
+        raise ValueError("vision requires operator mode, local inference and cameras")
+    if site and any(s.endswith("=synthetic") for s in args.camera):
+        raise ValueError("no synthetic camera in site modes")
+    if site and not sys.stdin.isatty():
+        raise ValueError("operator mode requires an interactive terminal")
+    feedback = Feedback(args)
+
+    def confirmed(request):
+        feedback.check()
+        answer = operator(request)
+        feedback.check()
+        if time.monotonic() >= episode.deadline:
+            return "unknown"
+        return answer
+
+    trial = Trial(args.out, args.item, args.side, confirmed if site else lambda _: "yes")
+    specs = ["top=synthetic"] if args.mode == "smoke" else args.camera
+    capture = Capture(trial.folder, specs, trial.start_ns)
+    trial.capture = capture
+
+    class Bottle(Session):
+        bench = "bottle"
+        proxy = "hexashell.bottle_proxy"
+        deadline_budgets = 1
+
+        def prompt_folder(self):
+            return str(ROOT / "prompts")
+
+        def open(self, settings, rec, attach):
+            self.rec = rec
+            self.attach = attach
+
+        def start_pictures(self):
+            return list(capture.frames()[0].items()) if args.vision else []
+
+        @property
+        def instruction(self):
+            return f"{trial.side} hand, {trial.item} to {trial.destination}, mode {args.mode}"
+
+        def card(self, settings):
+            return self.instruction, trial.status()
+
+        def dispatch(self, name, params, kwargs):
+            if params or kwargs or name not in {"look", *(s[0] for s in STAGES)}:
+                trial.halt = "invalid_call"
+                raise CallFailed("NotExecuted", "invalid robot call")
+            try:
+                result = trial.call(name)
+            except Exception as exc:
+                trial.halt = "observation_error"
+                self.errors.append(type(exc).__name__)
+                raise CallFailed("NotExecuted", "observation failed") from exc
+            if args.vision and name == "look":
+                for cam, img in capture.frames()[0].items():
+                    self.attach("look", img, cam)
+            self.rec.event(dict(kind="bottle_check", name=name, **result))
+            return result
+
+        @property
+        def step(self):
+            return trial.step
+
+        @property
+        def step_limit(self):
+            return len(STAGES)
+
+        @property
+        def verdict(self):
+            return dict(trial.status(), step=self.step, step_limit=self.step_limit,
+                        success=trial.status()["complete"], mode=args.mode,
+                        source="human_report" if site else "synthetic",
+                        hardware_commands=0)
+
+        @property
+        def over(self):
+            return trial.over
+
+        def over_text(self):
+            return json.dumps(self.verdict)
+
+        def timing_note(self):
+            return "Site checks are reported by a human. Synthetic checks use fixtures."
+
+        def conclude(self, timeout_s):
+            return self.verdict
+
+    class LoggedEpisode(Episode):
+        def _setup(self):
+            super()._setup()
+            if script:
+                return
+            # Keep the official gateway and serialization. Never resend a request.
+            ask, post = self.gateway.ask, self.gateway._post
+            count = 0
+            sent = False
+
+            def once(payload, timeout_s):
+                nonlocal sent
+                if sent:
+                    raise GatewayError("automatic resend disabled", "refused")
+                sent = True
+                return post(payload, timeout_s)
+
+            def logged(*a, **kw):
+                nonlocal count, sent
+                if count >= args.turns:
+                    raise GatewayError("request budget exhausted", "refused")
+                count += 1
+                sent = False
+                trial.save(f"request-{count:03d}", {"model": cfg.model, "n": count})
+                start = time.monotonic()
+                try:
+                    reply = ask(*a, **kw)
+                except BaseException as exc:
+                    trial.save(f"failed-{count:03d}", dict(n=count, error=type(exc).__name__,
+                                                          duration_s=time.monotonic()-start))
+                    raise
+                trial.save(f"reply-{count:03d}", dict(n=count, duration_s=time.monotonic()-start))
+                return reply
+
+            self.gateway.ask = logged
+            self.gateway._post = once
+            self.gateway.retries = 0
+
+    episode = LoggedEpisode(Bottle({"task_name": "bottle", "eval_seed": 0}), cfg,
+                            trial.folder / "episodes")
+    trial.save("start", dict(mode=args.mode, upstream=PIN, cameras=list(capture.specs),
+                             start_monotonic_ns=trial.start_ns, ros=bool(args.ros_python),
+                             reference=bool(points), vision=args.vision, seconds=args.seconds,
+                             max_turns=args.turns,
+                             **trial.status()))
+    error = None
+    try:
+        capture.start()
+        feedback.start()
+        capture.frames("start")
+        episode.run()
+        feedback.check()
+        capture.frames("end")
+    except BaseException as exc:
+        error = type(exc).__name__
+        raise
+    finally:
+        capture.close()
+        feedback.close()
+        trial.save("summary", dict(mode=args.mode, error=error, end=episode.end,
+                                   source="human_report" if site else "synthetic",
+                                   tokens=episode.tokens, cells=episode.cells,
+                                   bench=args.item, result_folder=str(episode.rec.dir.relative_to(trial.folder)),
+                                   feedback_error=feedback.error, hardware_commands=0,
+                                   errors=episode.errors, media_errors=capture.errors,
+                                   frames={n:v[0]+1 for n,v in capture.latest.items()},
+                                   turns=episode.turns, robot_calls=episode.robot_calls,
+                                   **trial.status()))
+    if points and not feedback.error:
+        with feedback.path.open() as f:
+            trial.save("reference_match", compare(points, f, args.side))
+    path = episode.rec.dir / "result.json"
+    result = json.loads(path.read_text())
+    print(path)
+    print(json.dumps({"verdict": result["verdict"], "end": result["end"],
+                      "errors": result["errors"]}, ensure_ascii=False))
+    return 0 if result["success"] and not result["errors"] and not capture.errors and not feedback.error else 1
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("mode", choices=["smoke", "model", "guided", "operator"])
+    p.add_argument("--camera", action="append", default=[], metavar="VIEW=INDEX_OR_RS:SERIAL")
+    p.add_argument("--vision", action="store_true", help="share camera frames with local model")
+    p.add_argument("--ros-python", help="Python with ROS 2 support, subscribes to arm and hand")
+    p.add_argument("--mapping", type=Path, help="local mapping for hand joint names")
+    p.add_argument("--arm-topic")
+    p.add_argument("--hand-topic")
+    p.add_argument("--reference", type=Path, help="local reference from teach.py")
+    p.add_argument("--out", type=Path, required=True, help="new local trial directory")
+    p.add_argument("--source", type=Path, default=ROOT / "vendor/HexaShell")
+    p.add_argument("--api", choices=["openai", "anthropic"], default="openai")
+    p.add_argument("--no-stream", action="store_true")
+    p.add_argument("--item", choices=DESTINATIONS, default="water")
+    p.add_argument("--side", choices=["left", "right"], default="right")
+    p.add_argument("--turns", type=int, default=16)
+    p.add_argument("--seconds", type=int, default=600)
+    args = p.parse_args()
+    if min(args.turns, args.seconds) < 1:
+        p.error("positive budgets required")
+    with tempfile.TemporaryDirectory() as tmp:
+        prepare(args.source, Path(tmp))
+        return run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

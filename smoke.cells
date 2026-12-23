@@ -1,0 +1,21 @@
+print(robot.look())
+# %%
+print(robot.find())
+# %%
+print(robot.measure())
+# %%
+print(robot.open())
+# %%
+print(robot.grasp())
+# %%
+print(robot.holding())
+# %%
+print(robot.lift())
+# %%
+print(robot.holding())
+# %%
+print(robot.transport())
+# %%
+print(robot.release())
+# %%
+print(robot.verify_place())

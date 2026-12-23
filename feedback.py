@@ -1,0 +1,70 @@
+"""Optional ROS subscriber in its own Python environment."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+
+class Feedback:
+    def __init__(self, args):
+        self.args = args
+        self.proc = None
+        self.path = args.out / "joints.jsonl"
+        self.stop = args.out / "observer.stop"
+        self.log = None
+        self.error = None
+
+    def start(self):
+        a = self.args
+        if not a.ros_python:
+            return
+        cmd = [a.ros_python, str(Path(__file__).with_name("observe.py")),
+               "--side", a.side, "--out", str(self.path),
+               "--stop-file", str(self.stop), "--duration", str(a.seconds+60),
+               "--arm-topic", a.arm_topic or f"/{a.side}/joint_states"]
+        if a.mapping:
+            cmd.extend(["--mapping", str(a.mapping)])
+        if a.hand_topic:
+            cmd.extend(["--topic", a.hand_topic])
+        self.log = (a.out/"observer.log").open("x")
+        env = {k:v for k,v in os.environ.items() if not k.endswith("API_KEY")}
+        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env=env)
+        deadline = time.monotonic()+10
+        while self.proc.poll() is None and time.monotonic()<deadline:
+            if self.ready():
+                return
+            time.sleep(.05)
+        raise RuntimeError("arm/hand feedback missing, see observer.log")
+
+    def ready(self):
+        for path in (self.path, self.path.with_suffix(".arm.jsonl")):
+            if not path.exists() or not path.stat().st_size:
+                return False
+            with path.open("rb") as f:
+                f.seek(max(0, path.stat().st_size-8192))
+                rows = f.read().split(b"\n")
+                if len(rows) < 3:
+                    return False
+                last = json.loads(rows[-2])
+                if time.monotonic_ns()-last["received_ns"] > 1_000_000_000:
+                    return False
+        return True
+
+    def check(self):
+        if self.proc and (self.proc.poll() is not None or not self.ready()):
+            self.error = "feedback_lost"
+            raise RuntimeError("feedback missing or stale")
+
+    def close(self):
+        if self.proc:
+            self.stop.touch(exist_ok=False)
+            try:
+                if self.proc.wait(timeout=5) != 0:
+                    self.error = "observer_exit"
+            except subprocess.TimeoutExpired:
+                self.error = "observer_timeout"
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+        if self.log:
+            self.log.close()

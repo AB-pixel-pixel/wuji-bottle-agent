@@ -1,0 +1,3 @@
+[submodule "vendor/HexaShell"]
+    path = vendor/HexaShell
+    url = https://github.com/HexaFuture/HexaShell.git
