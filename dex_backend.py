@@ -86,7 +86,7 @@ class Simulation:
         target = control.shape_targets(self.sim,side,shape,amount)
         result = self.ex.fingers(side,target,seconds)
         self.ex.shape[side] = shape
-        if result["steps"]>0:
+        if result["steps"] > 0 and not self.sim.over:
             self.executed.add("fingers")
         return dict(result=result,target=target,state=self.state(side))
 

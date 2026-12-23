@@ -1,4 +1,5 @@
 """Loopback fixture for dex-model. Requires the external DexJoCo-X runtime."""
+import argparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -38,13 +39,30 @@ class Model(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
     with HTTPServer(("127.0.0.1",0),Model) as srv:
         srv.count = 0
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         env = dict(os.environ,HEXASHELL_API_BASE=f"http://127.0.0.1:{srv.server_port}/v1",
                    HEXASHELL_MODEL="fixture",OPENAI_API_KEY="unused-fixture")
-        subprocess.run([sys.executable,str(Path(__file__).with_name("agent.py")),
-                        "dex-model","--no-stream","--turns","6",*sys.argv[1:]],
-                       env=env,check=True,timeout=180)
+        cmd = [sys.executable, str(Path(__file__).with_name("agent.py")), "dex-model",
+               "--no-stream", "--turns", "6", "--out", str(args.out)]
+        if args.source is not None:
+            cmd.extend(["--source", str(args.source)])
+        subprocess.run(cmd, env=env, check=True, timeout=180)
         srv.shutdown()
-        assert srv.count==6
+        requests = list(args.out.glob("*-request-*.json"))
+        replies = list(args.out.glob("*-reply-*.json"))
+        assert len(requests) == len(replies) == srv.count == 6
+
+    def result(name):
+        return json.loads((args.out / name).read_text())["value"]
+
+    start = result("00-result.json")
+    moved = result("02-result.json")["state"]
+    closed = result("03-result.json")["state"]
+    assert moved["grasp"][2] - start["grasp"][2] > 0.005
+    assert max(abs(a - b) for a, b in zip(closed["fingers"], moved["fingers"], strict=True)) > 0.1

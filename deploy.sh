@@ -17,16 +17,33 @@ for arg in "$@"; do
 done
 
 python_bin="${PYTHON_BIN:-python3.11}"
-command -v git >/dev/null
-command -v tar >/dev/null
+for tool in git tar flock; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "Missing system command: $tool" >&2
+        exit 2
+    fi
+done
 if ! "$python_bin" -c 'import platform, sys; sys.exit(not (sys.platform == "linux" and platform.machine() == "x86_64" and sys.version_info[:2] == (3, 11)))'; then
     echo "Use Linux x86_64 with Python 3.11 and venv support. Set PYTHON_BIN if needed." >&2
     exit 2
 fi
+if (( dex )); then
+    "$python_bin" -c 'from dex_runtime import activate_renderer; activate_renderer()' || exit 2
+fi
+
+mkdir -p local
+exec 9>local/deploy.lock
+flock -n 9 || {
+    echo "Another deployment is using this checkout." >&2
+    exit 2
+}
 
 git submodule update --init -- vendor/HexaShell
-if [[ ! -x .venv/bin/python ]]; then
-    "$python_bin" -m venv .venv
+if [[ ! -x .venv/bin/python ]] || ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
+    "$python_bin" -m venv .venv || {
+        echo "Virtual environment setup failed. Install Python 3.11 with venv and ensurepip support." >&2
+        exit 2
+    }
 fi
 python="$PWD/.venv/bin/python"
 "$python" -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else "The existing .venv needs Python 3.11.")'
@@ -37,35 +54,27 @@ if (( dex )); then
 fi
 "$python" -m pip install --only-binary=:all: "${requirements[@]}"
 "$python" -m pip check
-out="runs/deploy-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-"$python" agent.py smoke --out "$out/smoke"
+mkdir -p runs
+out="$(mktemp -d "runs/deploy-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")"
+echo "Deployment evidence: $out"
+"$python" -m pip freeze > "$out/installed.txt"
+bash run.sh smoke --out "$out/smoke"
 
 if (( dex )); then
-    pin=39f7c25018f674232ffcf385a61b89a116fde02d
     if [[ -z "${DEXJOCO_X_ROOT:-}" ]]; then
         export DEXJOCO_X_ROOT="$PWD/local/dexjoco-x"
         if [[ ! -e "$DEXJOCO_X_ROOT" ]]; then
-            mkdir -p "$(dirname "$DEXJOCO_X_ROOT")"
-            git clone --no-checkout https://github.com/dexjoco-x/DexJoCo-X-public.git "$DEXJOCO_X_ROOT"
-            git -C "$DEXJOCO_X_ROOT" checkout --detach "$pin"
+            pin="$("$python" -c 'from dex_runtime import DEX_PIN; print(DEX_PIN)')"
+            stage="$(mktemp -d "$PWD/local/.dexjoco-x.XXXXXXXX")"
+            trap 'rm -rf -- "$stage"' EXIT
+            git clone --no-checkout https://github.com/dexjoco-x/DexJoCo-X-public.git "$stage"
+            git -C "$stage" checkout --detach "$pin"
+            mv -T -- "$stage" "$DEXJOCO_X_ROOT"
+            trap - EXIT
         fi
     fi
-    if [[ "$(git -C "$DEXJOCO_X_ROOT" rev-parse HEAD)" != "$pin" ]] ||
-       [[ ! -f "$DEXJOCO_X_ROOT/evaluation/runtime.py" ]] ||
-       ! git -C "$DEXJOCO_X_ROOT" diff --quiet HEAD --; then
-        echo "DEXJOCO_X_ROOT must be an unmodified DexJoCo-X checkout at $pin." >&2
-        exit 2
-    fi
-    export MUJOCO_GL="${MUJOCO_GL:-osmesa}"
-    export PYOPENGL_PLATFORM="${PYOPENGL_PLATFORM:-$MUJOCO_GL}"
     export OPENBLAS_NUM_THREADS=1
     export CUDA_VISIBLE_DEVICES=
-    if [[ "$MUJOCO_GL" == osmesa ]]; then
-        "$python" -c 'import ctypes; ctypes.CDLL("libOSMesa.so.8")' || {
-            echo "Install OSMesa (libosmesa6 on Debian/Ubuntu) before the DexJoCo-X probe." >&2
-            exit 2
-        }
-    fi
-    "$python" agent.py dex --out "$out/dex"
+    bash run.sh dex --out "$out/dex"
 fi
 echo "Deployment checks passed. Results: $out"

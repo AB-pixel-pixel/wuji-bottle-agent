@@ -22,8 +22,6 @@ jobs:
   dex:
     runs-on: ubuntu-24.04
     env:
-      MUJOCO_GL: osmesa
-      PYOPENGL_PLATFORM: osmesa
       CUDA_VISIBLE_DEVICES: ''
       OPENBLAS_NUM_THREADS: '1'
     steps:
@@ -35,7 +33,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libosmesa6
-      - name: Deploy the pinned simulator and test the loopback gateway
+      - name: Deploy the pinned simulator
+        run: bash deploy.sh --dex
+      - name: Start from a fresh shell and test the loopback gateway
         run: |
-          bash deploy.sh --dex
+          env -u DISPLAY -u MUJOCO_GL -u PYOPENGL_PLATFORM bash run.sh dex --out runs/dex-fresh-shell
           .venv/bin/python test_dex_gateway.py --out runs/dex-loopback

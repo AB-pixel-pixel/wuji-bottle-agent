@@ -1,20 +1,30 @@
 # Wuji Bottle Agent
 
-用 [HexaShell](https://github.com/HexaFuture/HexaShell) 的 Agent 循环驱动单瓶操作试验，并提供可复现的 Linux 部署与 DexJoCo-X 仿真原语自检。一次试验选一侧手和一个物体。支持矿泉水 `water` 到左平台，洗衣液 `detergent` 和洗洁精 `dish_soap` 到右篮。
+在 Linux 上部署 [HexaShell](https://github.com/HexaFuture/HexaShell) Agent，运行瓶子流程的合成自检或 DexJoCo-X 仿真原语探针。合成用例覆盖矿泉水 `water` 到左平台，以及洗衣液 `detergent` 和洗洁精 `dish_soap` 到右篮的流程定义。
 
-**本分支只保留直接部署部分。** 现场示教与 C 线采集（`site.sh`、`teach.py`、`pose_skill.py`、ROS 反馈与相机录制等）见 [`teach` 分支](https://github.com/os-till-go/wuji-bottle-agent/tree/teach)。真机仍然只读：此项目不启动机器人驱动，不发布关节目标，不自动回放示教。合成模式的成功仅说明软件链路可用。
+现场示教与只读采集入口见 [`teach` 分支](https://github.com/os-till-go/wuji-bottle-agent/tree/teach)。真机部署所需的接入项见[联调说明](MOD.md#现场部署缺口)。
 
 ## 安装与自检
 
-使用 Linux x86_64、支持 Landlock 的内核、Python 3.11（含 `venv`）、Git 和 tar。以下命令创建仓库内的 `.venv`，安装固定的应用依赖，初始化锁定版本的 HexaShell，并执行一次合成自检。自检会验证视频写入与读回、HexaShell 沙箱和全部工具检查阶段。
+使用 Linux x86_64、支持 Landlock 与 seccomp 的内核、Python 3.11（含 `venv`）、Git、tar 和 `flock`（util-linux）。首次安装需要访问 GitHub 和 Python 包镜像。以下命令创建仓库内的 `.venv`，安装固定版本的依赖，初始化 HexaShell，并验证视频写入与读回、沙箱和合成工具流程。
 
 ```bash
 git clone https://github.com/os-till-go/wuji-bottle-agent.git
 cd wuji-bottle-agent
 bash deploy.sh
+bash run.sh smoke --out runs/smoke-01
 ```
 
-退出码为 0 时可在终端给出的 `runs/deploy-*/smoke/` 查看结果。用 `PYTHON_BIN=/path/to/python3.11 bash deploy.sh` 指定解释器。需要跑仿真原语时先安装 OSMesa（Debian/Ubuntu 为 `libosmesa6`），再运行 `bash deploy.sh --dex`。已有固定版本的 DexJoCo-X checkout 可通过 `DEXJOCO_X_ROOT` 复用。见[仿真说明](MOD.md#仿真执行)。
+安装自检结果和依赖快照 `installed.txt` 位于终端给出的 `runs/deploy-*/`。用 `PYTHON_BIN=/path/to/python3.11 bash deploy.sh` 指定解释器。启动器使用当前仓库的 `.venv`，每次运行填写一个新输出目录。
+
+仿真默认使用 OSMesa。Debian/Ubuntu 可用 `sudo apt-get install libosmesa6` 安装系统库。
+
+```bash
+bash deploy.sh --dex
+bash run.sh dex --out runs/dex-01
+```
+
+仿真新会话会采用同一默认后端，无需手动导出渲染变量。已有固定版本的 DexJoCo-X checkout 可通过 `DEXJOCO_X_ROOT` 复用。因下载中断留下的旧版本或不完整 checkout 会报错，保留其内容供检查。见[仿真说明](MOD.md#仿真执行)。
 
 更新用 `git pull --ff-only` 后重跑对应部署命令。直接运行 `agent.py` 时可用 `--source` 指向本地固定版本的 HexaShell checkout。安装完成后可运行 `.venv/bin/python -m unittest discover` 与 `.venv/bin/python test_gateway.py`，后者只使用回环测试网关。
 
@@ -36,11 +46,11 @@ find → measure → open → grasp → holding → lift → holding
 
 工具请求对应核验，包含接触、离桌、滑移和释放后稳定性检查。未接入自动三维定位、运动规划、闭环控制或自主视觉裁判。模型权重及服务不随仓库分发。
 
-配置上游所用的 `HEXASHELL_MODEL`、`HEXASHELL_API_BASE` 与 `OPENAI_API_KEY`，由本地环境注入密钥。默认使用 OpenAI 兼容工具调用接口。直接运行 agent.py 还支持 `--api anthropic` 和 `--no-stream`。先用 `python test_gateway.py` 检查回环模拟网关，再按已批准的模型预算启动。
+配置上游所用的 `HEXASHELL_MODEL`、`HEXASHELL_API_BASE` 与 `OPENAI_API_KEY`，由本地环境注入密钥。API 地址填服务提供的基础路径，例如 OpenAI 兼容网关通常以 `/v1` 结尾，HexaShell 会追加具体接口。远程网关使用 HTTPS，本机回环可用 HTTP。默认使用 OpenAI 兼容工具调用接口，可用 `--no-stream` 切换。Anthropic Messages 接口用 `--api anthropic` 并保持流式。可先用 `.venv/bin/python test_gateway.py` 验证回环工具协议。
 
 ```bash
 # 仅合成场景，模型请求上限由 --turns 指定
-python agent.py model --turns 16 --seconds 600 --out runs/model-01
+bash run.sh model --turns 16 --seconds 600 --out runs/model-01
 ```
 
 网关不自动重发，异常先查发出意图和返回日志。时间预算不代替看护。

@@ -28,7 +28,28 @@ def prepare(source, folder):
     sys.path.insert(0, str(folder))
 
 
-def run(args):
+def model_config(args):
+    required = ("HEXASHELL_API_BASE", "HEXASHELL_MODEL", "OPENAI_API_KEY")
+    missing = [name for name in required if not os.environ.get(name, "").strip()]
+    if missing:
+        raise ValueError("Set " + ", ".join(missing) + " for model mode.")
+    if args.api == "anthropic" and args.no_stream:
+        raise ValueError("The Anthropic gateway requires streaming. Remove --no-stream.")
+    api_base = os.environ["HEXASHELL_API_BASE"].strip()
+    try:
+        url = urlsplit(api_base)
+        port = url.port
+    except ValueError:
+        raise ValueError("Invalid HEXASHELL_API_BASE URL.") from None
+    local = url.hostname in ("127.0.0.1", "::1")
+    if (url.scheme not in ("https", "http") or not url.hostname or port == 0
+            or url.username is not None or url.query or url.fragment
+            or (not local and url.scheme != "https")):
+        raise ValueError("Set HEXASHELL_API_BASE to an HTTPS API base or HTTP on loopback.")
+    return dict(api_base=api_base, model=os.environ["HEXASHELL_MODEL"].strip(), api=args.api)
+
+
+def run(args, model):
     from hexashell.runtime.episode import Episode, Settings
     from hexashell.runtime.session import Session
     from hexashell.kernel.host import CallFailed
@@ -41,25 +62,17 @@ def run(args):
         script = str(ROOT / "dex.cells")
     source = "simulation" if sim else "synthetic"
     cfg = Settings(script=script, max_turns=args.turns, budget_s=args.seconds,
-                   api_key_file="", request_timeout_s=60, stream=not args.no_stream)
-    if not script:
-        cfg.api_base = os.environ["HEXASHELL_API_BASE"]
-        cfg.model = os.environ["HEXASHELL_MODEL"]
-        cfg.api = args.api
-        url = urlsplit(cfg.api_base)
-        local = url.hostname in ("127.0.0.1", "::1")
-        if (url.scheme not in ("https", "http") or not url.hostname or
-                url.username is not None or url.query or url.fragment or
-                (not local and url.scheme != "https")):
-            raise ValueError("Use HTTPS for synthetic runs or loopback for local model runs")
-        cfg.api_key()
+                   api_key_file="", request_timeout_s=60, stream=not args.no_stream, **model)
 
     trial = Trial(args.out, args.item, args.side, lambda _: "yes")
     specs = ["top=synthetic"] if args.mode == "smoke" else []
     capture = Capture(trial.folder, specs, trial.start_ns)
     trial.capture = capture
+    runtime = {}
     if sim:
         from dex_backend import Simulation
+        from dex_runtime import DEX_PIN
+        runtime = dict(dexjoco_x=DEX_PIN, renderer=os.environ["MUJOCO_GL"])
         trial.simulation = Simulation(trial)
         if script:
             cells = (ROOT / "dex.cells").read_text().replace("{side}", trial.side)
@@ -178,6 +191,7 @@ def run(args):
     trial.save("start", dict(mode=args.mode, upstream=PIN, cameras=list(capture.specs),
                              start_monotonic_ns=trial.start_ns, seconds=args.seconds,
                              max_turns=args.turns,
+                             **runtime,
                              **trial.status()))
     error = None
     try:
@@ -223,17 +237,19 @@ def main():
         p.error("positive budgets required")
     if args.out.exists():
         p.error("--out must be a new trial directory")
-    if args.mode in ("dex", "dex-model"):
-        root = os.environ.get("DEXJOCO_X_ROOT") or str(ROOT / "local" / "dexjoco-x")
-        if not (Path(root) / "evaluation" / "runtime.py").is_file():
-            p.error("DexJoCo-X runtime missing. Run bash deploy.sh --dex or set DEXJOCO_X_ROOT.")
-        os.environ["DEXJOCO_X_ROOT"] = str(Path(root).resolve())
+    try:
+        model = model_config(args) if args.mode in ("model", "dex-model") else {}
+        if args.mode in ("dex", "dex-model"):
+            from dex_runtime import configure_simulator
+            configure_simulator(os.environ.get("DEXJOCO_X_ROOT") or ROOT / "local/dexjoco-x")
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        p.error(str(exc))
     with tempfile.TemporaryDirectory() as tmp:
         try:
             prepare(args.source, Path(tmp))
         except (ValueError, OSError, subprocess.CalledProcessError) as exc:
             p.error(f"Could not prepare HexaShell at {PIN[:8]}: {exc}")
-        return run(args)
+        return run(args, model)
 
 
 if __name__ == "__main__":

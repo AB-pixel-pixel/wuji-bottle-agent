@@ -4,3 +4,11 @@ httpx==0.28.1
 pillow==13.0.0
 PyYAML==6.0.3
 msgpack==1.2.3
+
+# Transitive HTTP dependencies resolved on Linux x86_64 / Python 3.11.
+anyio==4.16.0
+certifi==2026.11.20
+h11==0.16.0
+httpcore==1.0.9
+idna==3.22
+typing-extensions==4.16.0
