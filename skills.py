@@ -32,14 +32,21 @@ class Trial:
         self.backend = backend
         self.start_ns = time.monotonic_ns()
         self.capture = None
+        self.simulation = None
         self.step = 0
         self.halt = None
 
     @property
     def over(self):
+        if self.simulation:
+            return self.halt is not None or self.step >= 32 or self.simulation.sim.over
         return self.halt is not None or self.step == len(STAGES)
 
     def status(self):
+        if self.simulation:
+            return dict(side=self.side,scene=self.simulation.sim.task,halt=self.halt,
+                        complete=self.halt is None and self.simulation.executed == {"hand","fingers"},
+                        executed=sorted(self.simulation.executed))
         return dict(item=self.item, side=self.side, destination=self.destination,
                     next=None if self.over else STAGES[self.step][0],
                     halt=self.halt, complete=self.step == len(STAGES))
@@ -51,6 +58,14 @@ class Trial:
             json.dump(data, f, allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
+
+    def dispatch(self, name, params, kwargs):
+        if self.simulation:
+            return self.simulation.dispatch(name, params, kwargs)
+        if params or kwargs or name not in {"look", *(s[0] for s in STAGES)}:
+            self.halt = "invalid_call"
+            raise ValueError("invalid observation call")
+        return self.call(name)
 
     def call(self, name):
         if self.over or name == "look":

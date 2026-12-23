@@ -1,0 +1,11 @@
+side = "{side}"
+s = robot.state(side)
+xyz = list(s["grasp"])
+xyz[2] += 0.015
+print(robot.preview(side, xyz))
+# %%
+print(robot.hand(side, xyz, point="grasp"))
+# %%
+print(robot.fingers(side, shape="wrap", amount=0.3))
+# %%
+print(robot.fingers(side, shape="open"))

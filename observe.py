@@ -25,6 +25,7 @@ def main():
     p.add_argument("--duration", type=float, default=5)
     p.add_argument("--stop-file", type=Path)
     p.add_argument("--arm-topic")
+    p.add_argument("--poses", nargs=4, metavar=("PALM","OBJECT","COMMAND","WORLD"))
     p.add_argument("--out", required=True, type=Path)
     args = p.parse_args()
     if not math.isfinite(args.duration) or args.duration <= 0:
@@ -67,7 +68,27 @@ def main():
 
         rclpy.init(args=[])
         node = rclpy.create_node("bottle_hand_observer")
+        poses = None
         try:
+            if args.poses:
+                from geometry_msgs.msg import PoseStamped
+                palm, obj, cmd, world = args.poses
+                poses = (args.out.parent/"poses.jsonl").open("x")
+                def record(kind,msg):
+                    stamp = msg.header.stamp.sec*10**9 + msg.header.stamp.nanosec
+                    data = dict(source_ns=stamp,received_ns=time.monotonic_ns(),kind=kind)
+                    if kind == "command":
+                        data["state"] = normalize(args.side,msg.name,msg.position,mapping)
+                    else:
+                        if msg.header.frame_id != world:
+                            raise ValueError("wrong world frame")
+                        p,q = msg.pose.position,msg.pose.orientation
+                        data.update(frame=world,pose=[p.x,p.y,p.z,q.x,q.y,q.z,q.w])
+                    poses.write(json.dumps(data,allow_nan=False)+"\n")
+                    poses.flush()
+                for kind, topic_name in (("palm",palm),("object",obj),("command",cmd)):
+                    node.create_subscription(JointState if kind=="command" else PoseStamped,
+                        topic_name,lambda msg,k=kind:record(k,msg),qos_profile_sensor_data)
             node.create_subscription(JointState, topic, receive, qos_profile_sensor_data)
             if args.arm_topic:
                 node.create_subscription(JointState, args.arm_topic, receive_arm,
@@ -78,6 +99,8 @@ def main():
                     break
                 rclpy.spin_once(node, timeout_sec=0.1)
         finally:
+            if poses:
+                poses.close()
             node.destroy_node()
             rclpy.shutdown()
     if count < 2:

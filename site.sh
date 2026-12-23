@@ -16,5 +16,11 @@ if [[ -n "${REFERENCE:-}" ]]; then args+=(--reference "$REFERENCE"); fi
 if [[ -n "${HAND_TOPIC:-}" ]]; then args+=(--hand-topic "$HAND_TOPIC"); fi
 if [[ -n "${ARM_TOPIC:-}" ]]; then args+=(--arm-topic "$ARM_TOPIC"); fi
 if [[ "${LOCAL_VISION:-0}" = 1 ]]; then args+=(--vision); fi
+if [[ "${TEACH_C:-0}" = 1 ]]; then
+  args+=(--poses "${PALM_TOPIC:?}" "${OBJECT_TOPIC:?}" "${COMMAND_TOPIC:?}" "${WORLD_FRAME:?}"
+         --calibration "${CALIBRATION_ID:?}")
+else
+  echo "Observation only. No object-relative skill without TEACH_C=1."
+fi
 echo "Local recording: $out"
 exec python agent.py "$mode" "${args[@]}"

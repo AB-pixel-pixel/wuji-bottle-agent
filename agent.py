@@ -36,6 +36,10 @@ def run(args):
     from feedback import Feedback
     from reference import compare, read_reference
     script = str(ROOT / "smoke.cells") if args.mode in ("smoke", "guided") else ""
+    sim = args.mode in ("dex","dex-model")
+    if args.mode == "dex":
+        script = str(ROOT/"dex.cells")
+    source = "simulation" if sim else ("human_report" if args.mode in ("operator","guided") else "synthetic")
     cfg = Settings(script=script, max_turns=args.turns, budget_s=args.seconds,
                    api_key_file="", request_timeout_s=60, stream=not args.no_stream)
     if not script:
@@ -50,6 +54,8 @@ def run(args):
             raise ValueError("Use HTTPS for synthetic runs or loopback for operator mode")
         cfg.api_key()
     site = args.mode in ("operator", "guided")
+    if args.poses and not (args.calibration and args.ros_python and site):
+        raise ValueError("poses require site mode, ROS and calibration ID")
     if site and not args.camera:
         raise ValueError("site runs require at least one --camera")
     if (args.ros_python or args.reference) and not site:
@@ -81,6 +87,13 @@ def run(args):
     specs = ["top=synthetic"] if args.mode == "smoke" else args.camera
     capture = Capture(trial.folder, specs, trial.start_ns)
     trial.capture = capture
+    if sim:
+        from dex_backend import Simulation
+        trial.simulation = Simulation(trial)
+        if script:
+            cells = (ROOT/"dex.cells").read_text().replace("{side}",trial.side)
+            cfg.script = str(trial.folder/"probe.cells")
+            Path(cfg.script).write_text(cells)
 
     class Bottle(Session):
         bench = "bottle"
@@ -88,30 +101,35 @@ def run(args):
         deadline_budgets = 1
 
         def prompt_folder(self):
-            return str(ROOT / "prompts")
+            return str(ROOT / ("sim_prompt" if sim else "prompts"))
 
         def open(self, settings, rec, attach):
             self.rec = rec
             self.attach = attach
+            if sim:
+                trial.simulation.open()
+
+        def close(self):
+            if sim:
+                trial.simulation.sim.close()
 
         def start_pictures(self):
             return list(capture.frames()[0].items()) if args.vision else []
 
         @property
         def instruction(self):
+            if sim:
+                return f"Test hand and fingers on the {trial.side} hand in simulation."
             return f"{trial.side} hand, {trial.item} to {trial.destination}, mode {args.mode}"
 
         def card(self, settings):
             return self.instruction, trial.status()
 
         def dispatch(self, name, params, kwargs):
-            if params or kwargs or name not in {"look", *(s[0] for s in STAGES)}:
-                trial.halt = "invalid_call"
-                raise CallFailed("NotExecuted", "invalid robot call")
             try:
-                result = trial.call(name)
+                result = trial.dispatch(name, params, kwargs)
             except Exception as exc:
-                trial.halt = "observation_error"
+                trial.halt = trial.halt or "tool_error"
                 self.errors.append(type(exc).__name__)
                 raise CallFailed("NotExecuted", "observation failed") from exc
             if args.vision and name == "look":
@@ -126,13 +144,13 @@ def run(args):
 
         @property
         def step_limit(self):
-            return len(STAGES)
+            return 32 if sim else len(STAGES)
 
         @property
         def verdict(self):
             return dict(trial.status(), step=self.step, step_limit=self.step_limit,
                         success=trial.status()["complete"], mode=args.mode,
-                        source="human_report" if site else "synthetic",
+                        source=source,
                         hardware_commands=0)
 
         @property
@@ -186,9 +204,11 @@ def run(args):
             self.gateway._post = once
             self.gateway.retries = 0
 
-    episode = LoggedEpisode(Bottle({"task_name": "bottle", "eval_seed": 0}), cfg,
+    info = {"task_name":"dex_probe","eval_seed":124778} if sim else {"task_name":"bottle","eval_seed":0}
+    episode = LoggedEpisode(Bottle(info), cfg,
                             trial.folder / "episodes")
     trial.save("start", dict(mode=args.mode, upstream=PIN, cameras=list(capture.specs),
+                             world=args.poses[-1] if args.poses else None, calibration=args.calibration,
                              start_monotonic_ns=trial.start_ns, ros=bool(args.ros_python),
                              reference=bool(points), vision=args.vision, seconds=args.seconds,
                              max_turns=args.turns,
@@ -208,9 +228,9 @@ def run(args):
         capture.close()
         feedback.close()
         trial.save("summary", dict(mode=args.mode, error=error, end=episode.end,
-                                   source="human_report" if site else "synthetic",
+                                   source=source,
                                    tokens=episode.tokens, cells=episode.cells,
-                                   bench=args.item, result_folder=str(episode.rec.dir.relative_to(trial.folder)),
+                                   bench=info["task_name"], result_folder=str(episode.rec.dir.relative_to(trial.folder)),
                                    feedback_error=feedback.error, hardware_commands=0,
                                    errors=episode.errors, media_errors=capture.errors,
                                    frames={n:v[0]+1 for n,v in capture.latest.items()},
@@ -229,7 +249,9 @@ def run(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode", choices=["smoke", "model", "guided", "operator"])
+    p.add_argument("mode", choices=["smoke", "model", "guided", "operator","dex","dex-model"])
+    p.add_argument("--poses",nargs=4,metavar=("PALM","OBJECT","COMMAND","WORLD"))
+    p.add_argument("--calibration")
     p.add_argument("--camera", action="append", default=[], metavar="VIEW=INDEX_OR_RS:SERIAL")
     p.add_argument("--vision", action="store_true", help="share camera frames with local model")
     p.add_argument("--ros-python", help="Python with ROS 2 support, subscribes to arm and hand")

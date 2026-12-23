@@ -1,5 +1,7 @@
 # Wuji Bottle Agent
 
+**新版入口**　[现场相对位姿采集与 DexJoCo-X 仿真](MOD.md) · [原始只读基线](https://github.com/os-till-go/wuji-bottle-agent/tree/baseline/readonly-b7ca1a7)。真机仍然只读。带参数的运动工具仅在 `dex` 和 `dex-model` 模式生效。
+
 用 [HexaShell](https://github.com/HexaFuture/HexaShell) 的 Agent 循环观察单瓶操作，记录双 Franka + Wuji 的现场示教，并对照手部关节状态。一次试验选一侧手和一个物体。支持矿泉水 `water` 到左平台，洗衣液 `detergent` 和洗洁精 `dish_soap` 到右篮。
 
 **当前版本只读联调。** 现场控制器和操作员负责运动。此项目不启动机器人驱动，不发布关节目标，不自动回放示教。现场的成功来自人工逐步确认，合成模式的成功仅说明软件链路可用。现场验证及保护措施由设备负责人按现场流程实施。
@@ -28,6 +30,8 @@ python test_gateway.py
 | model | 真实模型网关、合成反馈 | 测试所选模型的工具使用，可能计费 |
 | guided | 固定检查顺序、人工回答、相机 | 先采集现场示教，零模型请求 |
 | operator | 本机模型选择工具、人工回答、相机 | 现场测试 Agent 观察与判断 |
+| dex | 固定脚本调用 MuJoCo 原语 | 验证位移和闭指 |
+| dex-model | 网关模型选取参数，MuJoCo 执行 | 测试模型工具调用 |
 
 ## 现场运行和记录
 

@@ -25,6 +25,8 @@ class Feedback:
                "--arm-topic", a.arm_topic or f"/{a.side}/joint_states"]
         if a.mapping:
             cmd.extend(["--mapping", str(a.mapping)])
+        if a.poses:
+            cmd.extend(["--poses", *a.poses])
         if a.hand_topic:
             cmd.extend(["--topic", a.hand_topic])
         self.log = (a.out/"observer.log").open("x")
@@ -38,6 +40,19 @@ class Feedback:
         raise RuntimeError("arm/hand feedback missing, see observer.log")
 
     def ready(self):
+        if self.args.poses:
+            path = self.path.parent/"poses.jsonl"
+            if not path.exists():
+                return False
+            with path.open("rb") as f:
+                offset = max(0,path.stat().st_size-262144)
+                f.seek(offset)
+                lines = f.read().split(b"\n")[int(offset>0):-1]
+            now = time.monotonic_ns()
+            fresh = {r["kind"] for r in map(json.loads, lines)
+                     if now-r["received_ns"] < 1_000_000_000}
+            if fresh != {"palm","object","command"}:
+                return False
         for path in (self.path, self.path.with_suffix(".arm.jsonl")):
             if not path.exists() or not path.stat().st_size:
                 return False
