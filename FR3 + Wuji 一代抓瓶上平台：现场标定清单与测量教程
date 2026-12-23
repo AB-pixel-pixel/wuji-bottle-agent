@@ -1,0 +1,133 @@
+# FR3 + Wuji 一代抓瓶上平台：现场标定清单与测量教程
+
+本文配套 `config/franka_wuji.rig.json`。`commissioned` 置 true 前，下列每一项都要有实测来源。
+预填项（机器人地址、手序列号、相机序列号、payload、`realtime`）已按 2026-12-23 现场核对填好，不要改动，
+除非换了设备。长度用米，角度用弧度。建议全程顺序执行，后面的步骤依赖前面的结果。
+
+## 0. 前置条件
+
+- 左臂 FR3（172.16.0.3）在 Franka Desk 中已解锁、负载已配置为 0.73 kg（与 `payload` 一致），无报错。
+- 左手（3860365B3533）经 wujihandpy 连通，无故障码，张合正常。
+- 顶部相机 D435I（349522071247）固定牢靠，覆盖瓶子和平台，640×480@30 出图。
+- 桌面、平台、带盖矿泉水瓶（瓶型、装水量固定）就位，急停和防落措施可用。
+- 两张 ArUco 标记已打印：字典 `DICT_4X4_50`，ID 0 和 ID 1。
+
+## 1. 世界坐标系（先定，后面全部以它为准）
+
+世界 +Z 竖直向上，XY 水平，平台顶面四边分别平行于世界 X、Y。
+最省事的选法：**世界系 = FR3 基座系**（基座 +Z 本就向上），此时 `t_world_base` 填单位阵：
+
+```json
+"t_world_base": [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]
+```
+
+以下所有"世界坐标"即基座坐标。用机械臂自己量点最准：在 Franka Desk 里手动把法兰（或装在法兰上的
+探针）慢速移到目标点，用 franky 读法兰位姿取值（下面写作"触点读数法"）：
+
+```python
+import franky, numpy as np
+r = franky.Robot("172.16.0.3", realtime_config=franky.RealtimeConfig.Ignore)
+T = np.asarray(r.state.O_T_EE).reshape(4, 4).T  # 当前法兰(fr3_link8)在基座系的位姿
+```
+
+如果世界系不取基座系，`t_world_base` 就是把基座系变换到世界系的 4×4 刚体矩阵（旋转部分必须正交、
+行列式为 1），全部测量改在世界系读数。
+
+## 2. scene（场景几何）
+
+| 字段 | 是什么 | 怎么量 |
+|---|---|---|
+| `table_z` | 桌面顶面的世界 Z。只用于机械臂胶囊体的桌面碰撞检查，不用精到毫米 | 触点读数法：法兰碰桌面读 z；或从基座底面用尺量高差。平台放在桌上时就是桌面 |
+| `platform` | **平台顶面中心点**的世界坐标 [x, y, z]。x、y 是顶面几何中心（沿世界 X、Y 各取两边中点），z 是顶面高度 | 触点读数法：分别碰平台顶面四条边的中点读 x/y 取平均，z 直接碰顶面中心读。瓶子最终瓶底落在这一点上，代码用它核对视觉观测，允差 3 mm |
+| `size` | 平台顶面沿世界 X、Y 的**全长、全宽** [sx, sy] | 钢尺量顶面两边。`edge = (min(size) − diameter)/2` 是瓶边到平台边的余量，预演要求其为正，建议 ≥ 3 cm |
+| `diameter` | 瓶身最大直径（直筒段） | 卡尺量，多转几个角度取最大 |
+| `height` | **瓶底到瓶盖标记面**的高度：标记 0 水平贴在瓶盖中心，取瓶底平面到标记打印面（不是瓶盖顶）的竖直距离 | 瓶直立桌面，尺量桌面到标记面的距离。视觉用它从标记反推瓶底位置，差 1 mm 都会体现在落点高度上 |
+| `grasp_z` | 抓取中心距瓶底的高度，在直筒段上 | 按手型定：五指包络中心对准瓶身直筒中段，一般取瓶高的 40–60%。抓取时 TCP 会停在瓶底 + grasp_z 高度 |
+
+## 3. t_flange_grasp 与 envelope（手与转接件的几何）
+
+抓取坐标系：原点在五指包络中心，抓取时各轴与世界系对齐（手沿世界 +X 水平进瓶）。
+
+| 字段 | 是什么 | 怎么量 |
+|---|---|---|
+| `t_flange_grasp` | 4×4，把抓取系坐标变换到 fr3_link8 法兰系 | 优先取转接件 CAD/图纸尺寸合成；没有图纸就装好后实测：量法兰端面到包络中心的平移，和抓取姿态下手掌相对法兰的朝向（装成正交朝向，矩阵才好转动验证） |
+| `envelope` | 三条胶囊，顺序为**转接件、手掌、五指扫掠体**。每行 `[ax,ay,az, bx,by,bz, r]`：在抓取系中线段两端点加半径 | 从预抓（`opened`）到包络（`wrap`）五指扫过的最大外形，用直尺/卡尺按最保守（偏大）量。三条胶囊要完整包住手和转接件，路径检查靠它们避障；半径必须 > 0，偏大安全、偏大会牺牲可达空间 |
+
+验证方法：填完后先跑只读预演（见第 8 节），预演里的碰撞检查用的就是这三条胶囊。
+
+## 4. camera（相机外参与畸变）
+
+| 字段 | 是什么 | 怎么量 |
+|---|---|---|
+| `t_world_camera` | 4×4，彩色**光学坐标系**（OpenCV 约定：z 朝前、x 右、y 下）到世界系的变换 | 在已知世界位姿处放一张标记（可直接用贴好的标记 1）：用 `hexashell.real.franka_wuji.vision.locate` 同款 solvePnP 求出标记在相机系的位姿，与标记的世界位姿反解相机外参。多拍几帧取稳定值 |
+| （`tracking.distortion`） | 彩色相机在 640×480 下的 5 个 OpenCV 畸变系数 [k1,k2,p1,p2,k3] | 直接读 D435I 出厂标定：pyrealsense2 的 `color.profile.as_video_stream_profile().intrinsics.coeffs`；若要更准可自己用棋盘格/ChArUco 标定 |
+
+验证：填完后让相机同时看到两张标记，`locate` 会交叉核对 PnP 与深度（差 >12 mm 即报错），
+平台观测与 `scene.platform` 差 >3 mm 预演就拒绝，这两关过了外参才算对。
+
+## 5. profile（手型与接触标定，5×4：拇指到小指 × J1–J4）
+
+全部用弧度，顺序、零位、方向以设备实际为准。用 wujihandpy 实测，不要照抄别的手。
+
+| 字段 | 怎么标 |
+|---|---|
+| `lower` / `upper` | 软件内限。先读设备限位（`read_joint_lower_limit/upper_limit`），向内收一点（比如各收 0.02 rad），同时不得超出代码里 `URDF_LIMITS["left"]` 的参考（`hardware()` 会校验） |
+| `opened` | 张开的对掌预抓姿态：五指张开到能沿 +X 从侧面包住瓶子，且不与自身、转接件干涉。用手摆好后 `read_joint_actual_position` 读数 |
+| `wrap` | 对实际瓶子的包络目标：五指贴住瓶身直筒段的目标角。程序从 `opened` 向 `wrap` 匀速闭合，途中按接触判定逐指停 |
+| `contact_effort` | 每关节接触阈值。做 ≥10 次**空抓**（不夹瓶），记录各关节 effort 的包络（含自碰），阈值取包络上限再加安全余量。effort 是驱动信号不是牛顿 |
+| `max_effort` | 驱动输出上限，必须大于 `contact_effort`、不超过固件 effort 限（`read_joint_effort_limit`） |
+| `step_rad` | 单步最大角增量：按实际控制频率和滤波延迟定，保证单步位移在瓶壁上不产生冲击；约束 `0 < step_rad ≤ stall_rad/2 < max_error_rad/2 ≤ 0.1` |
+| `stall_rad` | 接触判定的跟踪偏差：目标角与实测角之差超过它且 effort 过阈值、关节近似停住，判为接触 |
+| `max_error_rad` | 异常中止偏差：跟踪误差超过它直接中止 |
+| `contact_window` | 5×2，每指一行。用实际瓶子、实际速度做 ≥10 次抓取，记录每指**首次满足接触条件时的闭合进度**（0=刚离开 opened，1=到达 wrap），取最早/最晚值，排除自碰和提前撞击的样本。范围必须在 (0,1) 内 |
+
+## 6. tracking（标记与力信号）
+
+| 字段 | 是什么 | 怎么量 |
+|---|---|---|
+| `marker_sizes` | 两张标记**黑边外沿**的实测边长 [s0, s1] | 打印后用尺量黑色方块外沿（不是纸张、不是含白边）。两张可以不同尺寸，顺序固定为 [标记0, 标记1]。打印必须等比例、不拉伸 |
+| `platform_offset` | 从**标记1中心**到**平台顶面中心**的世界偏移 [dx,dy,dz] | 标记 1 水平固定在平台边缘附近、避开落点，右向、上向分别对齐世界 +X、+Y。贴好后：offset = 平台顶面中心 − 标记1中心（世界系量，dz = 顶面高 − 标记面高） |
+| `loaded_fz` | 试提带载时基座系外力估计第 3 项（`O_F_ext_hat_K[2]`）的有符号牛顿区间 [low, high] | 完成手型标定后，真夹瓶做试提（约 25 mm），记录稳态 Fz 上下界。参考：空手时我们实测约 +3.6 N，带载 = 空手基线 + 瓶重 |
+| `supported_fz` | 瓶落座平台、手仍闭合（卸载后）的 Fz 区间 | 瓶放到平台上、手未松开时记录。代码强制 `loaded_fz` 与 `supported_fz` **不重叠**，两区间要拉开 |
+
+标记布置要求：ID 0 水平贴在瓶盖中心，ID 1 贴平台边缘附近。两张全程对相机可见、中心有可靠深度；
+标记被遮挡、重复、深度不符、帧停更都会中止任务。
+
+## 7. version
+
+标定版本字符串，能追溯到：机械臂（左臂 172.16.0.3）、手（左手 3860365B3533）、瓶型与装水量、
+相机安装位。例如 `"2026-12-24-left-fr3-d435i-bottleA-500ml-v1"`。任何一项变动都要换新版本并重新核对。
+
+## 8. 收尾核对（按顺序）
+
+1. JSON 语法检查：`python -m json.tool config/franka_wuji.rig.json`。
+2. `commissioned` 置 **true**，跑**只读预演**：
+   ```bash
+   .venv/bin/python -m hexashell.real.franka_wuji --rig config/franka_wuji.rig.json
+   ```
+   预演依次验证：负载与 payload 一致、手型在限位内、相机外参（标记深度/PnP 交叉核对、
+   平台观测与 scene 差 ≤3 mm）、瓶位可达、胶囊体不碰桌面/平台、路径无自碰。
+   报错按字段回去重量，不要放宽数值凑通过。
+3. 预演通过后，先在**无瓶**和**固定手腕**下各验证一次空载手型与抓取流程，再由操作员监护、
+   急停在手，加 `--allow-motion` 做一次真机搬运：
+   ```bash
+   .venv/bin/python -m hexashell.real.franka_wuji --rig config/franka_wuji.rig.json --allow-motion
+   ```
+4. 模型驱动的完整回合：
+   ```bash
+   .venv/bin/python -m hexashell.real.franka_wuji --rig config/franka_wuji.rig.json \
+     --episode config/franka_wuji.model.json --allow-motion
+   ```
+
+## 常见报错对照
+
+| 报错 | 原因 |
+|---|---|
+| `requires a commissioned Wuji 1 rig` | `commissioned` 还是 false，或 `generation` 不是 1 |
+| `missing version/serial/robot_ip` | 三个标识字段有空值 |
+| `calibrated hand limits exceed the URDF reference` | profile 的 lower/upper 超出了该侧 URDF 参考，限位填错或手侧不符 |
+| `FR3 end effector load does not match ...` | 控制柜负载被改过，与 `payload` 不一致 |
+| `marker 0/1 missing or ambiguous` | 标记不可见、反光、重复出现或字典/ID 不对 |
+| `marker depth unconfirmed` | 标记中心深度与 PnP 距离差 >12 mm：外参、畸变或标记尺寸错 |
+| `platform moved` | 平台观测与 `scene.platform` 差 >3 mm：外参、platform_offset 或 platform 填错 |
+| `Wuji handedness mismatch` | 接的手与 `side`/`serial` 不符（左手 3860365B3533） |
