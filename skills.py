@@ -94,9 +94,3 @@ class Trial:
         else:
             self.step += 1
         return self.status()
-
-
-def operator(request):
-    """Only the operator observes the site. No command is published."""
-    print(json.dumps(request), flush=True)
-    return input("Site observation only. Confirm evidence [yes/no/unknown]: ").strip()

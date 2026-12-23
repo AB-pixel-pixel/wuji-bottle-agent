@@ -15,7 +15,7 @@ jobs:
           python-version: '3.11'
       - name: Install and run synthetic smoke test
         run: bash deploy.sh
-      - name: Test capture, skills, poses and loopback gateway
+      - name: Run unit tests and loopback gateway
         run: |
           .venv/bin/python -m unittest discover
           .venv/bin/python test_gateway.py

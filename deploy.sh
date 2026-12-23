@@ -3,17 +3,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 usage() {
-    echo "Usage: bash deploy.sh [--dex] [--realsense] [--parquet]"
+    echo "Usage: bash deploy.sh [--dex]"
     echo "PYTHON_BIN defaults to python3.11. DEXJOCO_X_ROOT can point to a local pinned checkout."
 }
 
 dex=0
-extra=()
 for arg in "$@"; do
     case "$arg" in
         --dex) dex=1 ;;
-        --realsense) extra+=(pyrealsense2==2.59.2.11152) ;;
-        --parquet) extra+=(pyarrow==19.0.1) ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -38,7 +35,7 @@ requirements=(-r requirements.txt)
 if (( dex )); then
     requirements+=(-r requirements-dex.txt)
 fi
-"$python" -m pip install --only-binary=:all: "${requirements[@]}" "${extra[@]}"
+"$python" -m pip install --only-binary=:all: "${requirements[@]}"
 "$python" -m pip check
 out="runs/deploy-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 "$python" agent.py smoke --out "$out/smoke"

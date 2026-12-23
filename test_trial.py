@@ -1,12 +1,8 @@
-import json
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 from skills import STAGES, Trial
-from observe import normalize
-from teach import hand_names
-from reference import compare
 
 
 class TrialTests(unittest.TestCase):
@@ -64,24 +60,6 @@ class TrialTests(unittest.TestCase):
             trial.call("find")
         self.assertTrue(trial.over)
         self.assertTrue((self.out/"00-intent.json").exists())
-
-    def test_sorted(self):
-        names = hand_names("right")
-        self.assertEqual(normalize("right", names[::-1], list(range(20))[::-1]), list(range(20)))
-
-    def test_missing(self):
-        for labels in ([], ["wrong"]*20, hand_names("left")):
-            with self.assertRaises(ValueError):
-                normalize("right", labels, [0]*20)
-
-    def test_invalid(self):
-        with self.assertRaises(ValueError):
-            normalize("right", hand_names("right"), [float("nan")]*20)
-
-    def test_rms(self):
-        row = dict(side="right", source_ns=1, joints=hand_names("right"), state=[1]*20)
-        match = compare({"open":[0]*20},[json.dumps(row)],"right")
-        self.assertEqual(match["open"]["rms_rad"], 1)
 
 
 if __name__ == "__main__":

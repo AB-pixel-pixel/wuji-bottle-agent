@@ -13,23 +13,9 @@ class Camera:
         self.name = name
         self.source = source
         self.close = lambda: None
-        if source == "synthetic":
-            self.read = self.synthetic
-        elif source.startswith("rs:") and source[3:]:
-            import pyrealsense2 as rs
-            self.pipeline = rs.pipeline()
-            config = rs.config()
-            config.enable_device(source[3:])
-            config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
-            self.pipeline.start(config)
-            self.close = self.pipeline.stop
-            self.read = self.realsense
-        elif source.isdecimal():
-            self.device = cv2.VideoCapture(int(source))
-            self.close = self.device.release
-            self.read = self.webcam
-        else:
-            raise ValueError("expected a camera index or rs:SERIAL")
+        if source != "synthetic":
+            raise ValueError("only synthetic capture is available in this branch")
+        self.read = self.synthetic
 
     def synthetic(self):
         img = np.zeros((240, 400, 3), dtype=np.uint8)
@@ -38,18 +24,6 @@ class Camera:
         cv2.circle(img, (30 + int(time.monotonic()*100)%340, 150),
                    14, (170,220,60), -1)
         return img
-
-    def realsense(self):
-        frame = self.pipeline.wait_for_frames(2000).get_color_frame()
-        if not frame:
-            raise RuntimeError("no color frame")
-        return np.asanyarray(frame.get_data()).copy()
-
-    def webcam(self):
-        ok, image = self.device.read()
-        if not ok:
-            raise RuntimeError("camera read failed")
-        return image
 
 
 class Capture:
