@@ -25,6 +25,8 @@ class Feedback:
                "--arm-topic", a.arm_topic or f"/{a.side}/joint_states"]
         if a.mapping:
             cmd.extend(["--mapping", str(a.mapping)])
+        if a.arm_mapping:
+            cmd.extend(["--arm-mapping", str(a.arm_mapping)])
         if a.poses:
             cmd.extend(["--poses", *a.poses])
         if a.hand_topic:
@@ -37,7 +39,8 @@ class Feedback:
             if self.ready():
                 return
             time.sleep(.05)
-        raise RuntimeError("arm/hand feedback missing, see observer.log")
+        msg = "hand, arm, palm, object or command" if a.poses else "hand or arm"
+        raise RuntimeError(f"Missing or stale {msg} feedback. See observer.log.")
 
     def ready(self):
         if self.args.poses:
@@ -72,14 +75,20 @@ class Feedback:
             raise RuntimeError("feedback missing or stale")
 
     def close(self):
-        if self.proc:
-            self.stop.touch(exist_ok=False)
-            try:
-                if self.proc.wait(timeout=5) != 0:
-                    self.error = "observer_exit"
-            except subprocess.TimeoutExpired:
-                self.error = "observer_timeout"
-                self.proc.terminate()
-                self.proc.wait(timeout=5)
-        if self.log:
-            self.log.close()
+        try:
+            if self.proc:
+                self.stop.touch()
+                try:
+                    if self.proc.wait(timeout=5) != 0:
+                        self.error = self.error or "observer_exit"
+                except subprocess.TimeoutExpired:
+                    self.error = self.error or "observer_timeout"
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait()
+        finally:
+            if self.log:
+                self.log.close()

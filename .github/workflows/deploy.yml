@@ -1,0 +1,41 @@
+name: Deployment smoke test
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install and run synthetic smoke test
+        run: bash deploy.sh
+      - name: Test capture, skills, poses and loopback gateway
+        run: |
+          .venv/bin/python -m unittest discover
+          .venv/bin/python test_gateway.py
+  dex:
+    runs-on: ubuntu-24.04
+    env:
+      MUJOCO_GL: osmesa
+      PYOPENGL_PLATFORM: osmesa
+      CUDA_VISIBLE_DEVICES: ''
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install software rendering
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libosmesa6
+      - name: Deploy the pinned simulator and test the loopback gateway
+        run: |
+          bash deploy.sh --dex
+          .venv/bin/python test_dex_gateway.py --out runs/dex-loopback

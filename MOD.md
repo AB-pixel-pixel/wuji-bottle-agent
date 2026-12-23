@@ -14,7 +14,8 @@
 
 ```bash
 # 先在现场环境设置上表变量。未设置时 shell 会在启动前退出。
-TEACH_C=1 MODE=guided bash site.sh
+TEACH_C=1 bash site.sh check
+TEACH_C=1 bash site.sh guided
 ```
 
 若只有手部角度或 RGB 视频，普通 guided 可以继续收集，但无法导出相对位姿。启用 TEACH_C 后在启动和每次人工确认前后检查各流的接收新鲜度。动作期间仍可能丢帧，导出时再次核对时间。该版本依赖外部位姿源，没有自动从 RGB 恢复三维位姿。圆柱瓶的航向需有固定定义，否则不能可靠迁移。
@@ -37,15 +38,14 @@ world_poses = retarget(skill, new_pose, side, item, calibration)
 
 ## 仿真执行
 
-使用 README 的固定 HexaShell 和 [DexJoCo-X](https://github.com/dexjoco-x/DexJoCo-X-public/tree/39f7c25018f674232ffcf385a61b89a116fde02d) 官方运行环境与资产，按上游许可单独准备。运行解释器需要同时能导入本工程依赖和 MuJoCo。设置 DEXJOCO_X_ROOT 指向含 evaluation/runtime.py 的发布目录。Linux 无显示器可用 OSMesa。所有输出目录必须是新的。
+安装 OSMesa（Debian/Ubuntu 的 `libosmesa6`）后，从仓库根目录运行 `bash deploy.sh --dex`。部署脚本会将仿真依赖安装到同一个 `.venv`，复用固定版本 [DexJoCo-X](https://github.com/dexjoco-x/DexJoCo-X-public/tree/39f7c25018f674232ffcf385a61b89a116fde02d) 代码和资产，并在 CPU 上执行原语自检。默认检出到 `local/dexjoco-x`。也可用 `DEXJOCO_X_ROOT` 指定已有的同版 checkout。资产遵循上游许可。无需下载演示数据集或模型权重。所有输出目录须为新目录。
 
 ```bash
-export MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa
-python -m unittest test_pose test_capture test_skills
-python agent.py dex --out runs/probe
-python test_dex_gateway.py --out runs/loopback
+export MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=1
+.venv/bin/python agent.py dex --out runs/probe
+.venv/bin/python test_dex_gateway.py --out runs/loopback
 # 只有以下命令调用实际配置模型，先确认预算与数据权限
-python agent.py dex-model --out runs/model-probe
+.venv/bin/python agent.py dex-model --out runs/model-probe
 ```
 
 试验场为上游 bimanual_photograph 开发场景，固定种子 124778，仅借用双臂与灵巧手。不是瓶子分类评测。原语直接使用 Executor 和原生 shape_targets，未映射到现场硬件。参考 [dex.cells](dex.cells) 和[工具描述](sim_prompt/agent.md)。试验可重复调整动作，最多 32 次工具调用，默认右手。state 返回实测值，preview 和 reach 检查直线段运动学，hand 在预检后移动。arc 直接调用上游圆弧实现。没有全路径碰撞检查，不能当作真机规划器。

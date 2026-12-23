@@ -18,12 +18,81 @@ PIN = "11d48444ca8a09413cb03fe9d6e2521d3e1e8fa3"
 
 def prepare(source, folder):
     # Export committed files only. The worker imports proxies inside hexashell.
+    if not (source / ".git").exists():
+        raise ValueError("HexaShell checkout missing. Run bash deploy.sh or set --source.")
     archive = folder / "upstream.tar"
     subprocess.run(["git", "-C", str(source), "archive", "--format=tar",
                     "-o", str(archive), PIN, "hexashell"], check=True)
     subprocess.run(["tar", "-xf", str(archive), "-C", str(folder)], check=True)
     shutil.copyfile(ROOT / "proxy.py", folder / "hexashell/bottle_proxy.py")
     sys.path.insert(0, str(folder))
+
+
+def validate(args):
+    site = args.mode in ("operator", "guided", "site-check")
+    if args.poses and not (args.calibration and args.ros_python and site):
+        raise ValueError("poses require site mode, ROS and calibration ID")
+    if site and not args.camera:
+        raise ValueError("site modes require at least one --camera")
+    if args.mode == "site-check" and not args.ros_python:
+        raise ValueError("site-check requires --ros-python")
+    if (args.ros_python or args.reference) and not site:
+        raise ValueError("site feedback is disabled for synthetic runs")
+    if args.reference and (not args.ros_python or args.mode == "site-check"):
+        raise ValueError("--reference requires guided or operator mode with --ros-python")
+    if (args.arm_topic or args.hand_topic or args.mapping or args.arm_mapping) and not args.ros_python:
+        raise ValueError("ROS options require --ros-python")
+    if args.camera and not site:
+        raise ValueError("physical cameras require a site mode")
+    if args.vision and args.mode != "operator":
+        raise ValueError("vision requires operator mode, local inference and cameras")
+    if site and any(s.endswith("=synthetic") for s in args.camera):
+        raise ValueError("no synthetic camera in site modes")
+    if args.mode in ("guided", "operator") and not sys.stdin.isatty():
+        raise ValueError("guided and operator modes require an interactive terminal")
+
+
+def check_site(args):
+    """Record a short read-only preflight using the same inputs as a trial."""
+    from capture import Capture
+    from feedback import Feedback
+
+    start_ns = time.monotonic_ns()
+    capture = Capture(args.out, args.camera, start_ns)
+    feedback = Feedback(args)
+    args.out.mkdir(parents=True, exist_ok=False)
+    failure = "interrupted"
+    ready = False
+    try:
+        capture.start()
+        feedback.start()
+        _, first = capture.frames("start")
+        deadline = time.monotonic() + args.seconds
+        while time.monotonic() < deadline:
+            feedback.check()
+            capture.frames()
+            time.sleep(min(.1, max(0, deadline - time.monotonic())))
+        feedback.check()
+        _, last = capture.frames("end")
+        if any(last[name] <= index for name, index in first.items()):
+            raise RuntimeError("camera frames did not advance")
+        ready = True
+        failure = None
+    except (OSError, RuntimeError, ValueError) as exc:
+        failure = str(exc)
+    finally:
+        capture.close()
+        feedback.close()
+        verdict = dict(mode="site-check", ready=ready and not capture.errors and not feedback.error,
+                       error=failure, media_errors=capture.errors, feedback_error=feedback.error,
+                       frames={name: row[0]+1 for name, row in capture.latest.items()},
+                       side=args.side, item=args.item, pose_streams=bool(args.poses),
+                       start_monotonic_ns=start_ns, hardware_commands=0, model_requests=0)
+        report = args.out / "site-check.json"
+        report.write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
+        print(report)
+        print(json.dumps(verdict))
+    return 0 if verdict["ready"] else 1
 
 
 def run(args):
@@ -54,25 +123,7 @@ def run(args):
             raise ValueError("Use HTTPS for synthetic runs or loopback for operator mode")
         cfg.api_key()
     site = args.mode in ("operator", "guided")
-    if args.poses and not (args.calibration and args.ros_python and site):
-        raise ValueError("poses require site mode, ROS and calibration ID")
-    if site and not args.camera:
-        raise ValueError("site runs require at least one --camera")
-    if (args.ros_python or args.reference) and not site:
-        raise ValueError("site feedback is disabled for synthetic runs")
-    if args.reference and not args.ros_python:
-        raise ValueError("--reference requires --ros-python")
-    if (args.arm_topic or args.hand_topic or args.mapping) and not args.ros_python:
-        raise ValueError("ROS options require --ros-python")
     points = read_reference(args.reference, args.side, args.item) if args.reference else None
-    if args.camera and not site:
-        raise ValueError("physical cameras require guided or operator mode")
-    if args.vision and (args.mode != "operator" or not args.camera):
-        raise ValueError("vision requires operator mode, local inference and cameras")
-    if site and any(s.endswith("=synthetic") for s in args.camera):
-        raise ValueError("no synthetic camera in site modes")
-    if site and not sys.stdin.isatty():
-        raise ValueError("operator mode requires an interactive terminal")
     feedback = Feedback(args)
 
     def confirmed(request):
@@ -249,13 +300,14 @@ def run(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode", choices=["smoke", "model", "guided", "operator","dex","dex-model"])
+    p.add_argument("mode", choices=["smoke", "model", "site-check", "guided", "operator", "dex", "dex-model"])
     p.add_argument("--poses",nargs=4,metavar=("PALM","OBJECT","COMMAND","WORLD"))
     p.add_argument("--calibration")
     p.add_argument("--camera", action="append", default=[], metavar="VIEW=INDEX_OR_RS:SERIAL")
     p.add_argument("--vision", action="store_true", help="share camera frames with local model")
     p.add_argument("--ros-python", help="Python with ROS 2 support, subscribes to arm and hand")
     p.add_argument("--mapping", type=Path, help="local mapping for hand joint names")
+    p.add_argument("--arm-mapping", type=Path, help="local mapping for arm joint names")
     p.add_argument("--arm-topic")
     p.add_argument("--hand-topic")
     p.add_argument("--reference", type=Path, help="local reference from teach.py")
@@ -266,12 +318,30 @@ def main():
     p.add_argument("--item", choices=DESTINATIONS, default="water")
     p.add_argument("--side", choices=["left", "right"], default="right")
     p.add_argument("--turns", type=int, default=16)
-    p.add_argument("--seconds", type=int, default=600)
+    p.add_argument("--seconds", type=int, help="run budget in seconds (site-check defaults to 3)")
     args = p.parse_args()
+    if args.seconds is None:
+        args.seconds = 3 if args.mode == "site-check" else 600
     if min(args.turns, args.seconds) < 1:
         p.error("positive budgets required")
+    try:
+        validate(args)
+    except ValueError as exc:
+        p.error(str(exc))
+    if args.out.exists():
+        p.error("--out must be a new trial directory")
+    if args.mode == "site-check":
+        return check_site(args)
+    if args.mode in ("dex", "dex-model"):
+        root = os.environ.get("DEXJOCO_X_ROOT") or str(ROOT / "local" / "dexjoco-x")
+        if not (Path(root) / "evaluation" / "runtime.py").is_file():
+            p.error("DexJoCo-X runtime missing. Run bash deploy.sh --dex or set DEXJOCO_X_ROOT.")
+        os.environ["DEXJOCO_X_ROOT"] = str(Path(root).resolve())
     with tempfile.TemporaryDirectory() as tmp:
-        prepare(args.source, Path(tmp))
+        try:
+            prepare(args.source, Path(tmp))
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            p.error(f"Could not prepare HexaShell at {PIN[:8]}: {exc}")
         return run(args)
 
 

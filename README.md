@@ -6,27 +6,24 @@
 
 **当前版本只读联调。** 现场控制器和操作员负责运动。此项目不启动机器人驱动，不发布关节目标，不自动回放示教。现场的成功来自人工逐步确认，合成模式的成功仅说明软件链路可用。现场验证及保护措施由设备负责人按现场流程实施。
 
-## 从 GitHub 开始
+## 安装与自检
 
-使用 Linux、Python 3.11、Git、tar。只初始化 HexaShell 这一层子模块，无需下载它的仿真基准。
+使用 Linux x86_64、支持 Landlock 的内核、Python 3.11（含 `venv`）、Git 和 tar。以下命令创建仓库内的 `.venv`，安装固定的应用依赖，初始化锁定版本的 HexaShell，并执行一次合成自检。自检会验证视频写入与读回、HexaShell 沙箱和全部工具检查阶段。
 
 ```bash
 git clone https://github.com/os-till-go/wuji-bottle-agent.git
 cd wuji-bottle-agent
-git submodule update --init vendor/HexaShell
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python agent.py smoke --out "runs/smoke-$(date +%s)"
-python -m unittest test_skills test_capture
-python test_gateway.py
+bash deploy.sh
 ```
 
-更新时先 `git pull --ff-only`，再 `git submodule update --init vendor/HexaShell`。离线已有指定提交可传 `--source`。每次使用新的输出目录，已存在的目录会被拒绝。
+退出码为 0 时可在终端给出的 `runs/deploy-*/smoke/` 查看结果。用 `PYTHON_BIN=/path/to/python3.11 bash deploy.sh` 指定解释器。RealSense 安装加 `--realsense`，旧 LeRobot Parquet 提取加 `--parquet`。需要跑仿真原语时先安装 OSMesa（Debian/Ubuntu 为 `libosmesa6`），再运行 `bash deploy.sh --dex`。已有固定版本的 DexJoCo-X checkout 可通过 `DEXJOCO_X_ROOT` 复用。见[仿真说明](MOD.md#仿真执行)。
+
+更新用 `git pull --ff-only` 后重跑对应部署命令。直接运行 `agent.py` 时可用 `--source` 指向本地固定版本的 HexaShell checkout。安装完成后可运行 `.venv/bin/python -m unittest discover` 与 `.venv/bin/python test_gateway.py`，后者只使用回环测试网关。
 
 | 模式 | 决策与反馈 | 适用场景 |
 | --- | --- | --- |
 | smoke | 上游 ScriptGateway、合成反馈与合成画面 | 无设备、无模型的首次自检 |
+| site-check | 录制一段真实相机和 ROS 状态 | 现场采集前检查输入、时间戳及录制 |
 | model | 真实模型网关、合成反馈 | 测试所选模型的工具使用，可能计费 |
 | guided | 固定检查顺序、人工回答、相机 | 先采集现场示教，零模型请求 |
 | operator | 本机模型选择工具、人工回答、相机 | 现场测试 Agent 观察与判断 |
@@ -35,19 +32,22 @@ python test_gateway.py
 
 ## 现场运行和记录
 
-先确认已有 ROS 2 环境可订阅 `sensor_msgs/JointState`，且相机可由此进程独占读取。如果其他采集进程正在用相机，先协调设备归属。RealSense 彩色流需在 Agent 环境安装兼容的 `pyrealsense2`。通用相机使用 OpenCV 设备编号。以下示例在仓库根目录运行，ROS 环境由现场提前加载，示例编号需按现场核对。
+先在终端加载现场 ROS 2 环境，能订阅臂和手的 `sensor_msgs/JointState`。Agent 使用部署脚本创建的 Python 3.11 环境。订阅进程使用 `ROS_PYTHON`，通常是加载 ROS 环境后的 `/usr/bin/python3`。相机需能由采集进程独占读取。
 
 ```bash
-source .venv/bin/activate
-export ROS_PYTHON=/usr/bin/python3
-export TOP_CAMERA=0
-export SIDE=right ITEM=water
-bash site.sh
+mkdir -p local
+cp -n site.env.example local/site.env
+# Edit local/site.env with the site's device, topics and joint names.
+source local/site.env
+bash site.sh check
+bash site.sh guided
 ```
 
-可按需配置 `LEFT_CAMERA` 和 `RIGHT_CAMERA`。每个相机变量可取数字设备号或 `rs:SERIAL`，真实序列号只在现场配置。默认手话题为 `/<side>_hand/joint_states`，臂话题为 `/<side>/joint_states`，可用 `HAND_TOPIC`、`ARM_TOPIC` 覆盖。手按 `right_hand_finger1_joint1` 等 20 个关节名绑定，臂按 `right_fr3_joint1` 等 7 个关节名绑定。若手驱动命名不同，设置 `HAND_MAP` 指向本地 JSON，完整映射从期望名到驱动名。缺名、重复、无效值或时钟异常须先核清，不按数组位置猜测。
+配置 `TOP_CAMERA`、`LEFT_CAMERA`、`RIGHT_CAMERA` 中至少一项。值可取 OpenCV 设备号或 `rs:SERIAL`。默认手话题为 `/<side>_hand/joint_states`，臂话题为 `/<side>/joint_states`，可用 `HAND_TOPIC`、`ARM_TOPIC` 覆盖。手按 `right_hand_finger1_joint1` 等 20 个关节名绑定，臂按 `right_fr3_joint1` 等 7 个关节名绑定，左侧使用 `left` 前缀。现场命名不同时，用 `HAND_MAP`、`ARM_MAP` 分别指定本地 JSON，键为本工程期望名，值为驱动发布名。映射需完整且一对一。
 
-`site.sh` 需要至少一路相机和所选侧臂手反馈，自动建带 UTC 时间和进程号的本地目录。也可运行 `python agent.py guided --camera top=0 --out runs/camera-only-01` 单测相机和人工检查，此时没有 ROS 记录。
+`site.sh check` 对实际配置持续采样，写出 `site-check.json`、短视频和 ROS 反馈。通过时 `ready=true`。失败时查报告及 `observer.log`，相机与反馈异常会返回非零退出码。每次生成带 UTC 时间和进程号的结果目录，也可用 `SITE_OUT` 指定新的目录。启用 C 线位姿采集时，预检也检查掌、物体和手指指令流。见[相对位姿采集](MOD.md#现场先核对三路附加输入)。
+
+只需单测相机和人工检查时，可运行 `.venv/bin/python agent.py guided --camera top=0 --out runs/camera-only-01`。该用法无需 ROS。
 
 每一步只对已经观察到的结果填写 `yes`、`no` 或 `unknown`。不确定时填 `unknown`。遇到失抓、反馈中断或动作越序，Agent 结束该次检查。软件退出不会制动外部设备。现场急停和运动保护独立于本项目。
 
@@ -68,14 +68,14 @@ find → measure → open → grasp → holding → lift → holding
 # 仅合成场景，模型请求上限由 --turns 指定
 python agent.py model --turns 16 --seconds 600 --out runs/model-01
 # 已配置现场相机和 ROS 时，模型必须在本机回环地址
-MODE=operator bash site.sh
+bash site.sh operator
 ```
 
 现场默认只向本机模型提供检查状态。仅在本机模型获准查看现场画面且无外部转发时开启 `LOCAL_VISION=1`。此时起始画面与 look 照片进入模型上下文。网关不自动重发，异常先查发出意图和返回日志。时间预算不代替现场看护，终端等待人工输入可能跨过截止时间。
 
 ## C 线示教对照
 
-用 `python -m pip install pyarrow` 安装可选读取依赖。输入为 LeRobot v2.1 绝对关节命令数据，含动作语义、按名标注的手状态、命令及来源年龄。先人工核实物体和结果，再传入同一段中张手、初触、离桌、释放完成的四个帧号。示例帧号仅展示格式。
+用 `bash deploy.sh --parquet` 安装可选读取依赖。以下命令使用 `source .venv/bin/activate` 后的 Python。输入为 LeRobot v2.1 绝对关节命令数据，含动作语义、按名标注的手状态、命令及来源年龄。先人工核实物体和结果，再传入同一段中张手、初触、离桌、释放完成的四个帧号。示例帧号仅展示格式。
 
 ```bash
 python teach.py "$DATASET" --episode 0 --side right --item water \
@@ -90,6 +90,7 @@ REFERENCE=local/reference.json bash site.sh
 | 文件 | 内容 |
 | --- | --- |
 | `00-start.json`、`*-summary.json` | 运行模式、时钟起点、总耗时、阶段、停止原因、调用数、令牌、媒体和反馈异常 |
+| `site-check.json` | 现场输入预检结果、各相机帧数与故障 |
 | `*-intent.json`、`*-result.json` | 每步的动作、核验条件、回答、耗时和动作前后视频帧号 |
 | `*-request-*.json`、`*-reply-*.json`、`*-failed-*.json` | 模型请求意图与耗时，失败单列 |
 | `media/<view>.mp4`、`media/<view>.csv` | 各视角全程视频及逐帧主机采集时间。视频按名义 15 FPS 播放，精确对齐使用 CSV |

@@ -8,13 +8,18 @@ import time
 from teach import hand_names, reorder
 
 
-def normalize(side, names, angles, mapping=None):
-    expected = hand_names(side)
+def mapped_names(expected, mapping):
     if mapping is not None:
-        if set(mapping) != set(expected) or len(set(mapping.values())) != 20:
-            raise ValueError("expected an explicit one-to-one map for all twenty joints")
-        expected = [mapping[n] for n in expected]
-    return reorder(names, angles, expected)
+        if (not isinstance(mapping, dict) or set(mapping) != set(expected)
+                or any(not isinstance(name, str) or not name for name in mapping.values())
+                or len(set(mapping.values())) != len(expected)):
+            raise ValueError("expected an explicit one-to-one map for all joints")
+        return [mapping[n] for n in expected]
+    return expected
+
+
+def normalize(side, names, angles, mapping=None):
+    return reorder(names, angles, mapped_names(hand_names(side), mapping))
 
 
 def main():
@@ -22,6 +27,7 @@ def main():
     p.add_argument("--side", choices=["left","right"], required=True)
     p.add_argument("--topic")
     p.add_argument("--mapping", type=Path)
+    p.add_argument("--arm-mapping", type=Path)
     p.add_argument("--duration", type=float, default=5)
     p.add_argument("--stop-file", type=Path)
     p.add_argument("--arm-topic")
@@ -35,6 +41,9 @@ def main():
     from sensor_msgs.msg import JointState
 
     mapping = json.loads(args.mapping.read_text()) if args.mapping else None
+    arm_mapping = json.loads(args.arm_mapping.read_text()) if args.arm_mapping else None
+    arm_names = [f"{args.side}_fr3_joint{i}" for i in range(1, 8)]
+    driver_arm_names = mapped_names(arm_names, arm_mapping)
     topic = args.topic or f"/{args.side}_hand/joint_states"
     args.out.parent.mkdir(parents=True, exist_ok=True)
     count = 0
@@ -43,14 +52,13 @@ def main():
     with args.out.open("x") as f, args.out.with_suffix(".arm.jsonl").open("x") as arm:
         def receive_arm(msg):
             nonlocal arm_previous
-            names = [f"{args.side}_fr3_joint{i}" for i in range(1,8)]
-            q = reorder(msg.name, msg.position, names)
+            q = reorder(msg.name, msg.position, driver_arm_names)
             stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
             if stamp <= arm_previous:
                 raise ValueError("invalid arm timestamp")
             arm_previous = stamp
             arm.write(json.dumps(dict(source_ns=stamp, received_ns=time.monotonic_ns(),
-                                      joints=names, state=q), allow_nan=False) + "\n")
+                                      joints=arm_names, state=q), allow_nan=False) + "\n")
             arm.flush()
 
         def receive(msg):
@@ -74,8 +82,12 @@ def main():
                 from geometry_msgs.msg import PoseStamped
                 palm, obj, cmd, world = args.poses
                 poses = (args.out.parent/"poses.jsonl").open("x")
+                pose_stamps = dict(palm=0, object=0, command=0)
                 def record(kind,msg):
                     stamp = msg.header.stamp.sec*10**9 + msg.header.stamp.nanosec
+                    if stamp <= pose_stamps[kind]:
+                        raise ValueError(f"missing or non-increasing {kind} source timestamp")
+                    pose_stamps[kind] = stamp
                     data = dict(source_ns=stamp,received_ns=time.monotonic_ns(),kind=kind)
                     if kind == "command":
                         data["state"] = normalize(args.side,msg.name,msg.position,mapping)
@@ -83,6 +95,8 @@ def main():
                         if msg.header.frame_id != world:
                             raise ValueError("wrong world frame")
                         p,q = msg.pose.position,msg.pose.orientation
+                        if not math.isclose(math.hypot(q.x, q.y, q.z, q.w), 1, abs_tol=1e-3):
+                            raise ValueError(f"invalid {kind} quaternion")
                         data.update(frame=world,pose=[p.x,p.y,p.z,q.x,q.y,q.z,q.w])
                     poses.write(json.dumps(data,allow_nan=False)+"\n")
                     poses.flush()
